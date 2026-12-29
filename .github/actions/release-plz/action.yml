@@ -12,7 +12,7 @@ inputs:
     required: false
   version:
     description: Version of the fork to install.
-    default: 0.4.4-rusticdotdev.1
+    default: 0.4.4-rusticdotdev.2
     required: false
 
 outputs:
