@@ -70,7 +70,6 @@ impl Remote {
 
 #[derive(Deserialize, Debug)]
 pub struct PrCommit {
-    pub author: Option<Author>,
     pub sha: String,
 }
 
@@ -88,10 +87,7 @@ pub struct GitLabMrCommit {
 
 impl From<GitLabMrCommit> for PrCommit {
     fn from(value: GitLabMrCommit) -> Self {
-        Self {
-            author: None,
-            sha: value.id,
-        }
+        Self { sha: value.id }
     }
 }
 
@@ -1142,24 +1138,6 @@ pub struct GitHubCommitAuthor {
     pub login: Option<String>,
 }
 
-/// Returns the list of contributors for the given commits,
-/// excluding the PR author and bots.
-pub fn contributors_from_commits(commits: &[PrCommit], forge: ForgeType) -> Vec<String> {
-    let mut contributors = commits
-        .iter()
-        .skip(1) // skip pr author
-        .flat_map(|commit| &commit.author)
-        .filter(|author| {
-            let is_gitea_actions_account = forge == ForgeType::Gitea && author.id == -2;
-            let is_bot = author.login.ends_with("[bot]") || is_gitea_actions_account;
-            !is_bot
-        })
-        .map(|author| author.login.clone())
-        .collect::<Vec<_>>();
-    contributors.dedup();
-    contributors
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,45 +1270,5 @@ mod tests {
             "{error}"
         );
         server.verify().await;
-    }
-
-    #[test]
-    fn contributors_are_extracted_from_commits() {
-        let commits = vec![
-            PrCommit {
-                author: Some(Author {
-                    id: 1,
-                    login: "bob".to_string(),
-                }),
-                sha: "abc".to_string(),
-            },
-            PrCommit {
-                author: Some(Author {
-                    id: 2,
-                    login: "marco".to_string(),
-                }),
-                sha: "abc".to_string(),
-            },
-            PrCommit {
-                author: Some(Author {
-                    id: 3,
-                    login: "release[bot]".to_string(),
-                }),
-                sha: "abc".to_string(),
-            },
-            PrCommit {
-                author: Some(Author {
-                    id: -2,
-                    login: "gitea-actions".to_string(),
-                }),
-                sha: "abc".to_string(),
-            },
-            PrCommit {
-                author: None,
-                sha: "abc".to_string(),
-            },
-        ];
-        let contributors = contributors_from_commits(&commits, ForgeType::Gitea);
-        assert_eq!(contributors, vec!["marco"]);
     }
 }

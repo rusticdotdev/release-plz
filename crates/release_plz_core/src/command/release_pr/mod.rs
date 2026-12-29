@@ -12,9 +12,7 @@ use tracing::{Instrument as _, debug, info, instrument};
 use url::Url;
 pub(crate) mod git;
 
-use crate::git::forge::{
-    ForgeType, GitClient, GitPr, PrEdit, contributors_from_commits, validate_labels,
-};
+use crate::git::forge::{ForgeType, GitClient, GitPr, PrEdit, validate_labels};
 use crate::git::github_graphql;
 use crate::pr::{DEFAULT_BRANCH_PREFIX, Pr};
 use crate::{
@@ -248,50 +246,21 @@ async fn handle_opened_pr(
     new_pr: &Pr,
     branch_prefix: &str,
 ) -> Result<ReleasePr, anyhow::Error> {
-    let pr_commits = git_client
-        .pr_commits(opened_pr.number)
-        .await
-        .context("cannot get commits of release-plz pr")?;
-    let pr_contributors = contributors_from_commits(&pr_commits, git_client.forge);
-    Ok(if pr_contributors.is_empty() {
-        // There are no contributors, so we can force-push
-        // in this PR, because we don't care about the git history.
-        match update_pr(
-            git_client,
-            opened_pr,
-            pr_commits.len(),
-            repo,
-            new_pr,
-            branch_prefix,
-        )
-        .await
-        {
-            Ok(()) => ReleasePr::new(opened_pr, new_pr.base_branch.clone()),
-            Err(e) => {
-                tracing::error!(
-                    "cannot update release pr {}: {:?}. I'm closing the old release pr and opening a new one",
-                    opened_pr.number,
-                    e
-                );
-                git_client
-                    .close_pr(opened_pr.number)
-                    .await
-                    .context("cannot close old release-plz prs")?;
-                create_pr(git_client, repo, new_pr).await?
-            }
+    match update_pr(git_client, opened_pr, repo, new_pr, branch_prefix).await {
+        Ok(()) => Ok(ReleasePr::new(opened_pr, new_pr.base_branch.clone())),
+        Err(e) => {
+            tracing::error!(
+                "cannot update release pr {}: {:?}. I'm closing the old release pr and opening a new one",
+                opened_pr.number,
+                e
+            );
+            git_client
+                .close_pr(opened_pr.number)
+                .await
+                .context("cannot close old release-plz prs")?;
+            create_pr(git_client, repo, new_pr).await
         }
-    } else {
-        // There's a contributor, so we don't want to force-push in this PR.
-        // We close it because we want to save the contributor's work.
-        // TODO improvement: check how many lines the commit added, if no lines (for example a merge to update the branch),
-        //      then don't count it as a contributor.
-        info!("closing pr {} to preserve git history", opened_pr.html_url);
-        git_client
-            .close_pr(opened_pr.number)
-            .await
-            .context("cannot close old release-plz prs")?;
-        create_pr(git_client, repo, new_pr).await?
-    })
+    }
 }
 
 async fn create_pr(git_client: &GitClient, repo: &Repo, pr: &Pr) -> anyhow::Result<ReleasePr> {
@@ -310,7 +279,6 @@ async fn create_pr(git_client: &GitClient, repo: &Repo, pr: &Pr) -> anyhow::Resu
 async fn update_pr(
     git_client: &GitClient,
     opened_pr: &GitPr,
-    commits_number: usize,
     repository: &Repo,
     new_pr: &Pr,
     branch_prefix: &str,
@@ -332,7 +300,11 @@ async fn update_pr(
         // See https://github.com/release-plz/release-plz/issues/2957
         github_force_push(git_client, opened_pr.branch(), &new_pr.title, repository).await?;
     } else {
-        update_pr_branch(commits_number, opened_pr, repository).with_context(|| {
+        let pr_commits = git_client
+            .pr_commits(opened_pr.number)
+            .await
+            .context("cannot get commits of release-plz pr")?;
+        update_pr_branch(pr_commits.len(), opened_pr, repository).with_context(|| {
             format!(
                 "failed to update pr branch with changes from `{}` branch",
                 repository.original_branch()
@@ -672,14 +644,6 @@ mod tests {
 
         let server = MockServer::start().await;
         mock_github_push(&server, &base_sha, graphql_commit_created(), Some(200)).await;
-        Mock::given(method("GET"))
-            .and(path("/repos/owner/repo/pulls/42/commits"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"sha": "old-release-sha", "author": {"id": 1, "login": "release-plz[bot]"}}
-            ])))
-            .expect(1)
-            .mount(&server)
-            .await;
         Mock::given(method("PATCH"))
             .and(path("/repos/owner/repo/pulls/42"))
             .and(body_partial_json(json!({"title": "chore: release v0.2.0"})))
@@ -801,7 +765,6 @@ mod tests {
         let error = update_pr(
             &github_client(&server),
             &opened_pr,
-            1,
             &repo,
             &new_pr,
             DEFAULT_BRANCH_PREFIX,
